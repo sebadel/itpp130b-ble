@@ -249,6 +249,32 @@ def disconnect_existing(mac_addr):
         log.warning(f"bluetoothctl disconnect failed: {e}")
 
 
+def prefer_le_bearer(mac_addr):
+    """Prefer LE bearer in BlueZ (5.80+ with Experimental=true) to avoid BREDR.ProfileUnavailable."""
+    dev_path = f"/org/bluez/hci0/dev_{mac_addr.upper().replace(':', '_')}"
+    try:
+        subprocess.run(
+            [
+                'busctl', 'set-property', 'org.bluez', dev_path,
+                'org.bluez.Device1', 'PreferredBearer', 's', 'le',
+            ],
+            capture_output=True, timeout=3
+        )
+    except Exception:
+        pass
+
+
+async def _acquire_mtu_safe(client):
+    """Negotiate the real GATT MTU on BlueZ instead of falling back to the 23-byte default."""
+    backend = getattr(client, '_backend', None)
+    acquire = getattr(backend, '_acquire_mtu', None)
+    if callable(acquire):
+        try:
+            await acquire()
+        except Exception as e:
+            log.warning(f"Could not acquire MTU (using default): {e}")
+
+
 def prepare_data(data, landscape=False):
     """Convert raw input data to TSPL commands."""
     if is_tspl(data):
@@ -313,11 +339,13 @@ async def ble_send(mac_addr, send_data):
         log.info(f"TSPL header: {repr(preview[:200])}")
 
     disconnect_existing(mac_addr)
+    prefer_le_bearer(mac_addr)
     await asyncio.sleep(1)
 
     log.info(f"Connecting to {mac_addr}...")
     try:
         async with BleakClient(mac_addr, timeout=15) as client:
+            await _acquire_mtu_safe(client)
             log.info(f"Connected directly, MTU={client.mtu_size}")
             await _send_to_printer(client, send_data)
             return
@@ -336,13 +364,16 @@ async def ble_send(mac_addr, send_data):
         sys.exit(1)
 
     log.info(f"Found: {device.name} [{device.address}]")
+    prefer_le_bearer(device.address)
     async with BleakClient(device) as client:
+        await _acquire_mtu_safe(client)
         log.info(f"Connected via scan, MTU={client.mtu_size}")
         await _send_to_printer(client, send_data)
 
 
 async def _send_to_printer(client, send_data):
     write_char = None
+    write_char_props = []
     uuid_lower = [c.lower() for c in BLE_WRITE_CHARS]
     excl_lower = [c.lower() for c in EXCLUDE_CHARS]
 
@@ -352,6 +383,7 @@ async def _send_to_printer(client, send_data):
             for char in service.characteristics:
                 if str(char.uuid).lower() == preferred_uuid:
                     write_char = char.uuid
+                    write_char_props = list(getattr(char, 'properties', []))
                     log.info(f"Using preferred characteristic: {char.uuid}")
                     break
             if write_char:
@@ -366,6 +398,7 @@ async def _send_to_printer(client, send_data):
                 if 'write-without-response' in char.properties or 'write' in char.properties:
                     if char_uuid_str not in excl_lower:
                         write_char = char.uuid
+                        write_char_props = list(char.properties)
                         log.info(f"Using fallback characteristic: {char.uuid} ({char.properties})")
                         break
             if write_char:
@@ -377,11 +410,15 @@ async def _send_to_printer(client, send_data):
         sys.exit(1)
 
     import time
-    mtu = client.mtu_size - 3
+    mtu = max(20, client.mtu_size - 3)
+    use_response = 'write' in write_char_props
 
     if isinstance(send_data, list):
         total = sum(len(c) for c in send_data)
-        log.info(f"Sending {total} bytes in {len(send_data)} strips via BLE (MTU={client.mtu_size})")
+        log.info(
+            f"Sending {total} bytes in {len(send_data)} strips via BLE "
+            f"(MTU={client.mtu_size}, chunk={mtu}, response={use_response})"
+        )
         t_start = time.monotonic()
         all_chunks = 0
         for i, strip in enumerate(send_data):
@@ -389,21 +426,25 @@ async def _send_to_printer(client, send_data):
             while offset < len(strip):
                 chunk = strip[offset:offset + mtu]
                 try:
-                    await client.write_gatt_char(write_char, chunk, response=False)
+                    await client.write_gatt_char(write_char, chunk, response=use_response)
                 except Exception as e:
                     log.warning(f"Write error at strip {i} offset {offset}: {e}, retrying")
                     await asyncio.sleep(0.1)
-                    await client.write_gatt_char(write_char, chunk, response=False)
+                    await client.write_gatt_char(write_char, chunk, response=use_response)
                 offset += len(chunk)
                 all_chunks += 1
-                await asyncio.sleep(BLE_CHUNK_DELAY)
+                if not use_response:
+                    await asyncio.sleep(BLE_CHUNK_DELAY)
             if i < len(send_data) - 1 and i > 0:
                 await asyncio.sleep(0.1)
         t_sent = time.monotonic()
         elapsed = t_sent - t_start
         log.info(f"Sent {total} bytes in {all_chunks} chunks in {elapsed:.1f}s ({total/max(elapsed,0.001):.0f} bytes/s)")
     else:
-        log.info(f"Sending {len(send_data)} bytes of TSPL data via BLE (MTU={client.mtu_size})")
+        log.info(
+            f"Sending {len(send_data)} bytes of TSPL data via BLE "
+            f"(MTU={client.mtu_size}, chunk={mtu}, response={use_response})"
+        )
         t_start = time.monotonic()
         offset = 0
         total = len(send_data)
@@ -411,14 +452,15 @@ async def _send_to_printer(client, send_data):
         while offset < total:
             chunk = send_data[offset:offset + mtu]
             try:
-                await client.write_gatt_char(write_char, chunk, response=False)
+                await client.write_gatt_char(write_char, chunk, response=use_response)
             except Exception as e:
                 log.warning(f"Write error at {offset}: {e}, retrying")
                 await asyncio.sleep(0.1)
-                await client.write_gatt_char(write_char, chunk, response=False)
+                await client.write_gatt_char(write_char, chunk, response=use_response)
             offset += len(chunk)
             chunks += 1
-            await asyncio.sleep(BLE_CHUNK_DELAY)
+            if not use_response:
+                await asyncio.sleep(BLE_CHUNK_DELAY)
         t_sent = time.monotonic()
         elapsed = t_sent - t_start
         log.info(f"Sent {total} bytes in {chunks} chunks in {elapsed:.1f}s ({total/max(elapsed,0.001):.0f} bytes/s)")

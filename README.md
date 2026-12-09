@@ -103,6 +103,12 @@ for hardware and video testing.
 - The driver is currently tuned for the ITPP130B and TSPL-compatible devices.
 - BLE discovery can be intermittent; power-cycling the printer usually restores
   advertising.
+- On BlueZ 5.80+ dual-mode adapters, BlueZ may attempt a classic BR/EDR
+  connection and fail with `BREDR.ProfileUnavailable`. Enabling
+  `Experimental = true` in `/etc/bluetooth/main.conf` lets the backend select
+  the LE bearer automatically via `PreferredBearer = le`. Avoid pairing the
+  printer in desktop Bluetooth settings, as a classic bond can make BlueZ
+  auto-reconnect and hold the single BLE link open (solid green LED).
 - Firmware may advance one extra blank label after some jobs.
 
 ## License
